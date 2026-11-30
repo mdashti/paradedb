@@ -410,6 +410,23 @@ impl CreateUpperPathsHookArgs {
             || (!(*parse).havingQual.is_null() && (*parse).havingQual.any(is_int8_sum))
     }
 
+    pub unsafe fn has_float_group(&self) -> bool {
+        let parse = self.root().parse;
+        if parse.is_null() || (*parse).groupClause.is_null() || (*parse).targetList.is_null() {
+            return false;
+        }
+
+        PgList::<pg_sys::SortGroupClause>::from_pg((*parse).groupClause)
+            .iter_ptr()
+            .any(|gc| {
+                let expr = pg_sys::get_sortgroupclause_expr(gc, (*parse).targetList);
+                !expr.is_null()
+                    && aggregatescan::join_targetlist::unwrap_to_var(expr).is_some_and(|var| {
+                        matches!((*var).vartype, pg_sys::FLOAT4OID | pg_sys::FLOAT8OID)
+                    })
+            })
+    }
+
     pub unsafe fn has_date_group(&self) -> bool {
         let parse = self.root().parse;
 
