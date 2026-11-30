@@ -190,7 +190,7 @@ pub unsafe fn project_aggregate_row_to_slot(
 }
 
 /// Aggregate results arrive in the fast field's storage encoding. A
-/// numeric AVG carries its row count beside the sum as
+/// numeric or exact `int8` AVG has its row count beside the sum as
 /// `[count u64 BE, decimal-bytes sum]` and divides through
 /// `AnyNumeric` so the result scale follows Postgres' numeric
 /// division rules, matching a non-pushed-down AVG. Everything else
@@ -211,26 +211,26 @@ pub fn datafusion_agg_to_datum(
     if col.data_type() == &arrow_schema::DataType::Null || col.is_null(row_idx) {
         return Ok(None);
     }
-    let numeric_field = field_type.filter(|f| f.is_numeric());
-    match (is_avg, numeric_field) {
-        (true, Some(_)) => {
-            let blob = col.as_binary::<i32>().value(row_idx);
-            let (count, sum_bytes) = decode_avg_blob(blob)
-                .unwrap_or_else(|e| panic!("BUG: failed to decode numeric AVG blob: {e}"));
-            let res = (count != 0)
-                .then(|| {
-                    let sum = decimal_bytes_to_anynumeric(sum_bytes, None)
-                        .unwrap_or_else(|e| panic!("BUG: failed to decode numeric AVG sum: {e}"));
-                    (sum / AnyNumeric::from(count as i64)).into_datum()
-                })
-                .flatten();
-            Ok(res)
-        }
-        (_, numeric) => crate::postgres::types_arrow::arrow_array_to_datum(
-            col,
-            row_idx,
-            result_type_oid.into(),
-            numeric.and_then(|field_type| field_type.numeric_scale()),
-        ),
+    // The native `avg` returns a float, so only the two exact forms return `Binary`.
+    if is_avg && col.data_type() == &arrow_schema::DataType::Binary {
+        let blob = col.as_binary::<i32>().value(row_idx);
+        let (count, sum_bytes) = decode_avg_blob(blob)
+            .unwrap_or_else(|e| panic!("BUG: failed to decode numeric AVG blob: {e}"));
+        let res = (count != 0)
+            .then(|| {
+                let sum = decimal_bytes_to_anynumeric(sum_bytes, None)
+                    .unwrap_or_else(|e| panic!("BUG: failed to decode numeric AVG sum: {e}"));
+                (sum / AnyNumeric::from(count as i64)).into_datum()
+            })
+            .flatten();
+        return Ok(res);
     }
+    crate::postgres::types_arrow::arrow_array_to_datum(
+        col,
+        row_idx,
+        result_type_oid.into(),
+        field_type
+            .filter(|f| f.is_numeric())
+            .and_then(|field_type| field_type.numeric_scale()),
+    )
 }

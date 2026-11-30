@@ -155,6 +155,29 @@ impl FilterExpr {
             .unwrap_or(false)
     }
 
+    /// True if this tree reads the value of a [`FilterExpr::AggRef`] that satisfies `pred`. A
+    /// null test of the aggregate does not read its value.
+    pub fn any_compared_agg_ref(&self, pred: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            FilterExpr::AggRef(idx) => pred(*idx),
+            FilterExpr::IsNull(inner) | FilterExpr::IsNotNull(inner)
+                if matches!(**inner, FilterExpr::AggRef(_)) =>
+            {
+                false
+            }
+            FilterExpr::BinOp { left, right, .. } => {
+                left.any_compared_agg_ref(pred) || right.any_compared_agg_ref(pred)
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => children
+                .iter()
+                .any(|child| child.any_compared_agg_ref(pred)),
+            FilterExpr::Not(inner) | FilterExpr::IsNull(inner) | FilterExpr::IsNotNull(inner) => {
+                inner.any_compared_agg_ref(pred)
+            }
+            _ => false,
+        }
+    }
+
     /// Collects every FILTER `(plan_position, predicate)` pair in this tree.
     pub fn collect_search_predicates<'a>(
         &'a self,
