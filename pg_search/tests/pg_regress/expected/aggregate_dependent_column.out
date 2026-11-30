@@ -45,16 +45,25 @@ FROM dependent_col_items
 WHERE id @@@ pdb.all()
 GROUP BY price, kind
 ORDER BY price, kind;
-                                                                                                            QUERY PLAN                                                                                                             
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Custom Scan (ParadeDB Aggregate Scan) on public.dependent_col_items
-   Output: price, kind, pdb.agg_fn('COUNT(*)'::text)
-   Index: dependent_col_items_idx
-   Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
-     Applies to Aggregates: COUNT(*)
-     Group By: price, kind
-     Aggregate Definition: {"grouped":{"aggs":{"grouped":{"terms":{"field":"kind","order":{"_key":"asc"},"segment_size":65000,"size":65000}}},"terms":{"field":"price","order":{"_key":"asc"},"segment_size":65000,"size":65000}}}
-(7 rows)
+                                                                     QUERY PLAN                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: price, kind, (count(*))
+   Sort Key: dependent_col_items.price, dependent_col_items.kind
+   ->  Custom Scan (ParadeDB Aggregate Scan)
+         Output: price, kind, (count(*))
+         Backend: DataFusion
+         Indexes: dependent_col_items_idx (dependent_col_items)
+         Group By: kind, price
+         Aggregates: COUNT(*)
+         DataFusion Physical Plan: 
+           : AggregateExec: mode=Final, gby=[price@0 as price, kind@1 as kind], aggr=[count(1) as agg_0]
+           :   TantivyDecodeExec: decode=[kind]
+           :     AggregateExec: mode=Partial, gby=[price@0 as price, kind@1 as kind], aggr=[count(1) as agg_0]
+           :       TantivyFetchExec: fetch=[kind]
+           :         CooperativeExec
+           :           PgSearchScan: table=dependent_col_items, segments=1, visibility=eager, query={"with_index":{"query":{"all":{"field":"id"}}}}
+(16 rows)
 
 SELECT price, kind, COUNT(*)
 FROM dependent_col_items
