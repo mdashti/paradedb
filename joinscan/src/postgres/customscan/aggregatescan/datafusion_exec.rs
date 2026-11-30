@@ -50,7 +50,8 @@ use crate::postgres::customscan::aggregatescan::privdat::{
 use crate::postgres::customscan::datafusion::cardinality_agg::tantivy_cardinality_udaf;
 use crate::postgres::customscan::datafusion::carry_value::carry_value;
 use crate::postgres::customscan::datafusion::numeric_agg::{
-    numeric_bytes_avg_udaf, numeric_bytes_sum_udaf, numeric64_avg_udaf, numeric64_sum_udaf,
+    int8_avg_udaf, numeric_bytes_avg_udaf, numeric_bytes_sum_udaf, numeric64_avg_udaf,
+    numeric64_sum_udaf,
 };
 use crate::postgres::customscan::datafusion::pdb_agg_udaf::{pdb_combine_agg, pdb_precombine_agg};
 use crate::postgres::customscan::datafusion::timestamp_to_date::timestamp_to_date_udf;
@@ -275,6 +276,7 @@ pub async fn build_join_aggregate_plan(
                     Some(field_type) => numeric_sum(col, field_type),
                 }),
                 AggKind::Avg => agg_field_col(agg, plan).map(|col| match &agg.numeric {
+                    None if agg.is_exact_int8_avg() => int8_avg_udaf().call(vec![col]),
                     None => avg(col),
                     Some(field_type) => numeric_avg(col, field_type),
                 }),

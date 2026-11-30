@@ -34,6 +34,9 @@
 //! AVG returns `[count: u64 BE, sum: decimal-bytes]` in one `Binary` value.
 //! The final `sum / count` division happens on the Postgres side with
 //! `AnyNumeric` so the result scale matches Postgres' division rules.
+//!
+//! `int8_avg` does the same for an `int8` column, where the native `avg`
+//! divides in f64 and rounds past 2^53.
 
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
@@ -59,6 +62,7 @@ pub const NUMERIC64_SUM_NAME: &str = "numeric64_sum";
 pub const NUMERIC64_AVG_NAME: &str = "numeric64_avg";
 pub const NUMERIC_BYTES_SUM_NAME: &str = "numeric_bytes_sum";
 pub const NUMERIC_BYTES_AVG_NAME: &str = "numeric_bytes_avg";
+pub const INT8_AVG_NAME: &str = "int8_avg";
 
 static NUMERIC64_SUM: LazyLock<Arc<AggregateUDF>> =
     LazyLock::new(|| Arc::new(AggregateUDF::from(Numeric64Sum::new())));
@@ -68,6 +72,8 @@ static NUMERIC_BYTES_SUM: LazyLock<Arc<AggregateUDF>> =
     LazyLock::new(|| Arc::new(AggregateUDF::from(NumericBytesSum::new())));
 static NUMERIC_BYTES_AVG: LazyLock<Arc<AggregateUDF>> =
     LazyLock::new(|| Arc::new(AggregateUDF::from(NumericBytesAvg::new())));
+static INT8_AVG: LazyLock<Arc<AggregateUDF>> =
+    LazyLock::new(|| Arc::new(AggregateUDF::from(Int8Avg::new())));
 
 pub fn numeric64_sum_udaf() -> Arc<AggregateUDF> {
     Arc::clone(&NUMERIC64_SUM)
@@ -83,6 +89,10 @@ pub fn numeric_bytes_sum_udaf() -> Arc<AggregateUDF> {
 
 pub fn numeric_bytes_avg_udaf() -> Arc<AggregateUDF> {
     Arc::clone(&NUMERIC_BYTES_AVG)
+}
+
+pub fn int8_avg_udaf() -> Arc<AggregateUDF> {
+    Arc::clone(&INT8_AVG)
 }
 
 /// Split an AVG result blob into `(count, decimal-bytes sum)`.
@@ -159,6 +169,12 @@ impl NumericSumState {
         } else if self.special == Special::Finite {
             self.scaled += value as i128;
         }
+    }
+
+    /// An `int8` has no sentinel encodings, so every value is a number.
+    fn add_i64(&mut self, value: i64) {
+        self.seen = true;
+        self.scaled += value as i128;
     }
 
     /// Decodes straight to digits and builds the `BigDecimal` from them:
@@ -491,6 +507,15 @@ impl NumericAvgAccumulator {
         Ok(())
     }
 
+    fn update_i64(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let arr = values[0].as_primitive::<arrow_array::types::Int64Type>();
+        for v in arr.iter().flatten() {
+            self.state.add_i64(v);
+            self.count += 1;
+        }
+        Ok(())
+    }
+
     fn sum_bytes(&self) -> Result<Option<Vec<u8>>> {
         self.state.encode(self.scale)
     }
@@ -542,6 +567,7 @@ delegate_accumulator!(
     NumericAvgAccumulator,
     update_binary
 );
+delegate_accumulator!(Int8AvgAccumulator, NumericAvgAccumulator, update_i64);
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Numeric64Avg {
@@ -616,6 +642,42 @@ impl AggregateUDFImpl for NumericBytesAvg {
         Ok(Box::new(NumericBytesAvgAccumulator(
             NumericAvgAccumulator::new(0),
         )))
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        Ok(avg_state_fields(args))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Int8Avg {
+    signature: Signature,
+}
+
+impl Int8Avg {
+    fn new() -> Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        }
+    }
+}
+
+impl AggregateUDFImpl for Int8Avg {
+    fn name(&self) -> &str {
+        INT8_AVG_NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Binary)
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        reject_distinct(&args, self.name())?;
+        Ok(Box::new(Int8AvgAccumulator(NumericAvgAccumulator::new(0))))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -700,6 +762,24 @@ mod tests {
         state.add_scaled_i64(Decimal64NoScale::nan().raw());
         state.add_scaled_i64(100);
         assert_eq!(decode(&state.encode(2).unwrap().unwrap()), "NaN");
+    }
+
+    #[test]
+    fn avg_i64_has_no_sentinels() {
+        let mut avg = NumericAvgAccumulator::new(0);
+        let values: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![
+            Some(Decimal64NoScale::nan().raw()),
+            Some(i64::MAX),
+            None,
+            Some(i64::MAX),
+        ]));
+        avg.update_i64(&[values]).unwrap();
+        let expected = 2 * i128::from(i64::MAX) + i128::from(Decimal64NoScale::nan().raw());
+        assert_eq!(avg.count, 3);
+        assert_eq!(
+            decode(&avg.sum_bytes().unwrap().unwrap()),
+            expected.to_string()
+        );
     }
 
     #[test]
