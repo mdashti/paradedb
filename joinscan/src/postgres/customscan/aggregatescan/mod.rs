@@ -750,7 +750,7 @@ impl CustomScan for AggregateScan {
                             || builder.args().has_numeric_aggregate()
                             // Tantivy sums int8 in f64, which rounds past 2^53. Only
                             // take queries the Tantivy backend would have taken.
-                            || (builder.args().has_int8_sum_aggregate()
+                            || (builder.args().has_int8_sum_or_avg_aggregate()
                                 && (gucs::enable_custom_scan_without_operator()
                                     || search_operator_relations::applies_to(
                                         builder.args().root,
@@ -2004,6 +2004,17 @@ impl AggregateScan {
                         "HAVING on a NUMERIC aggregate is not supported".into(),
                     )));
                 }
+                // The exact AVG(bigint) is a sum and a count, which only Postgres divides.
+                if having.any_compared_agg_ref(&|idx| {
+                    targetlist
+                        .aggregates
+                        .get(idx)
+                        .is_some_and(|a| a.is_exact_int8_avg())
+                }) {
+                    return Err(warn(AggregateDeclineReason::Other(
+                        "HAVING that compares AVG(bigint) is not supported".into(),
+                    )));
+                }
                 Some(having)
             } else {
                 None
@@ -2945,8 +2956,11 @@ unsafe fn resolve_topk_sort_target(
     let targetlist = extracted_target.targetlist();
     if let Some(agg_idx) = extracted_target.aggregate_index(sort_expr) {
         let agg = &targetlist.aggregates[agg_idx];
-        if matches!(agg.agg_kind, join_targetlist::AggKind::Avg) && agg.numeric.is_some() {
-            return Err("ORDER BY on a NUMERIC AVG aggregate is not supported for pushdown".into());
+        if agg.is_avg_blob() {
+            return Err(
+                "ORDER BY on a NUMERIC or bigint AVG aggregate is not supported for pushdown"
+                    .into(),
+            );
         }
         if matches!(agg.agg_kind, AggKind::PdbAgg(_)) {
             return Err("ORDER BY on pdb.agg() is not supported".into());
