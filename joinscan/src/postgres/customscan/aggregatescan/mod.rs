@@ -765,6 +765,9 @@ impl CustomScan for AggregateScan {
                             // This only selects the backend to consider: the extractor still
                             // rejects DATE(timestamptz) and non-bare timestamp expressions.
                             || (!has_paradedb_agg && builder.args().has_date_group())
+                            // Tantivy's terms aggregation turns a whole float key into an
+                            // integer key, and it orders and merges keys by their kind.
+                            || builder.args().has_float_group()
                             || groupby::has_ungrouped_column(builder.args())
                     };
                 let use_datafusion = use_datafusion && (!has_paradedb_agg || pdb_route.is_some());
