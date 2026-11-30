@@ -1,0 +1,339 @@
+CREATE EXTENSION IF NOT EXISTS pg_search;
+CREATE TABLE float_nan_order_t (id int PRIMARY KEY, d double precision, r real);
+CREATE INDEX float_nan_order_t_idx ON float_nan_order_t USING paradedb (id, d, r);
+-- Two immutable segments and a mutable one. Row 7 holds a NaN with the sign bit set.
+SET paradedb.global_mutable_segment_rows = 0;
+INSERT INTO float_nan_order_t VALUES
+    (1, 5, 5), (2, 'NaN', 'NaN'), (3, 'Infinity', 'Infinity'), (4, NULL, NULL);
+INSERT INTO float_nan_order_t VALUES
+    (5, 1, 1), (6, '-Infinity', '-Infinity'), (7, -('NaN'::float8), -('NaN'::real));
+RESET paradedb.global_mutable_segment_rows;
+INSERT INTO float_nan_order_t VALUES (8, 3, 3), (9, 'NaN', 'NaN');
+SET max_parallel_workers_per_gather = 0;
+-- Top K: NaN is above Infinity
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC, id LIMIT 5;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Limit
+   Output: id, d
+   ->  Custom Scan (ParadeDB Base Scan) on public.float_nan_order_t
+         Output: id, d
+         Table: float_nan_order_t
+         Index: float_nan_order_t_idx
+         Worker Selection: Row-capped
+         Exec Method: TopKScanExecState
+         Scores: false
+            TopK Order By: d desc, id asc
+            TopK Limit: 5
+         Full Index Scan: true
+         Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
+(13 rows)
+
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC, id LIMIT 5;
+ id |    d     
+----+----------
+  4 |         
+  2 |      NaN
+  7 |      NaN
+  9 |      NaN
+  3 | Infinity
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC NULLS LAST, id LIMIT 4;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Limit
+   Output: id, d
+   ->  Custom Scan (ParadeDB Base Scan) on public.float_nan_order_t
+         Output: id, d
+         Table: float_nan_order_t
+         Index: float_nan_order_t_idx
+         Worker Selection: Row-capped
+         Exec Method: TopKScanExecState
+         Scores: false
+            TopK Order By: d desc nulls last, id asc
+            TopK Limit: 4
+         Full Index Scan: true
+         Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
+(13 rows)
+
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC NULLS LAST, id LIMIT 4;
+ id |    d     
+----+----------
+  2 |      NaN
+  7 |      NaN
+  9 |      NaN
+  3 | Infinity
+(4 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT id, r FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY r ASC, id LIMIT 6;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Limit
+   Output: id, r
+   ->  Custom Scan (ParadeDB Base Scan) on public.float_nan_order_t
+         Output: id, r
+         Table: float_nan_order_t
+         Index: float_nan_order_t_idx
+         Worker Selection: Row-capped
+         Exec Method: TopKScanExecState
+         Scores: false
+            TopK Order By: r asc, id asc
+            TopK Limit: 6
+         Full Index Scan: true
+         Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
+(13 rows)
+
+SELECT id, r FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY r ASC, id LIMIT 6;
+ id |     r     
+----+-----------
+  6 | -Infinity
+  5 |         1
+  8 |         3
+  1 |         5
+  3 |  Infinity
+  2 |       NaN
+(6 rows)
+
+-- Every NaN is the same value in a filter
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d = 'NaN' ORDER BY id;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: id
+   Sort Key: float_nan_order_t.id
+   ->  Custom Scan (ParadeDB Base Scan) on public.float_nan_order_t
+         Output: id
+         Table: float_nan_order_t
+         Index: float_nan_order_t_idx
+         Worker Selection: Row-capped
+         Exec Method: ColumnarExecState
+         Columnar: id
+         Scores: false
+         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"term":{"field":"d","value":{"$__pdb_float__":"NaN"}}}]}}
+(12 rows)
+
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d = 'NaN' ORDER BY id;
+ id 
+----
+  2
+  7
+  9
+(3 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d > 'Infinity' ORDER BY id;
+                                                                                          QUERY PLAN                                                                                          
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: id
+   Sort Key: float_nan_order_t.id
+   ->  Custom Scan (ParadeDB Base Scan) on public.float_nan_order_t
+         Output: id
+         Table: float_nan_order_t
+         Index: float_nan_order_t_idx
+         Worker Selection: Row-capped
+         Exec Method: ColumnarExecState
+         Columnar: id
+         Scores: false
+         Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"range":{"field":"d","lower_bound":{"excluded":{"$__pdb_float__":"inf"}},"upper_bound":null}}]}}
+(12 rows)
+
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d > 'Infinity' ORDER BY id;
+ id 
+----
+  2
+  7
+  9
+(3 rows)
+
+SET paradedb.enable_aggregate_custom_scan TO on;
+-- MAX is NaN, and MIN ignores NaN while another value exists
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t WHERE id @@@ pdb.all();
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan) on public.float_nan_order_t
+   Output: pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text), pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text)
+   Index: float_nan_order_t_idx
+   Tantivy Query: {"with_index":{"query":{"all":{"field":"id"}}}}
+     Applies to Aggregates: MAX(d), MIN(d), MAX(r), MIN(r)
+     Aggregate Definition: {"0":{"max":{"field":"d","missing":null}},"1":{"min":{"field":"d","missing":null}},"2":{"max":{"field":"r","missing":null}},"3":{"min":{"field":"r","missing":null}}}
+(6 rows)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t WHERE id @@@ pdb.all();
+ max |    min    | max |    min    
+-----+-----------+-----+-----------
+ NaN | -Infinity | NaN | -Infinity
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'NaN';
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan) on public.float_nan_order_t
+   Output: pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text), pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text)
+   Index: float_nan_order_t_idx
+   Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"term":{"field":"d","value":{"$__pdb_float__":"NaN"}}}]}}
+     Applies to Aggregates: MAX(d), MIN(d), MAX(r), MIN(r)
+     Aggregate Definition: {"0":{"max":{"field":"d","missing":null}},"1":{"min":{"field":"d","missing":null}},"2":{"max":{"field":"r","missing":null}},"3":{"min":{"field":"r","missing":null}}}
+(6 rows)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'NaN';
+ max | min | max | min 
+-----+-----+-----+-----
+ NaN | NaN | NaN | NaN
+(1 row)
+
+-- An infinity is the MIN and the MAX of a set that holds nothing else
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'Infinity';
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan) on public.float_nan_order_t
+   Output: pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text), pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text)
+   Index: float_nan_order_t_idx
+   Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"term":{"field":"d","value":{"$__pdb_float__":"inf"}}}]}}
+     Applies to Aggregates: MAX(d), MIN(d), MAX(r), MIN(r)
+     Aggregate Definition: {"0":{"max":{"field":"d","missing":null}},"1":{"min":{"field":"d","missing":null}},"2":{"max":{"field":"r","missing":null}},"3":{"min":{"field":"r","missing":null}}}
+(6 rows)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'Infinity';
+   max    |   min    |   max    |   min    
+----------+----------+----------+----------
+ Infinity | Infinity | Infinity | Infinity
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = '-Infinity';
+                                                                                           QUERY PLAN                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan) on public.float_nan_order_t
+   Output: pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text), pdb.agg_fn('MAX'::text), pdb.agg_fn('MIN'::text)
+   Index: float_nan_order_t_idx
+   Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"term":{"field":"d","value":{"$__pdb_float__":"-inf"}}}]}}
+     Applies to Aggregates: MAX(d), MIN(d), MAX(r), MIN(r)
+     Aggregate Definition: {"0":{"max":{"field":"d","missing":null}},"1":{"min":{"field":"d","missing":null}},"2":{"max":{"field":"r","missing":null}},"3":{"min":{"field":"r","missing":null}}}
+(6 rows)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = '-Infinity';
+    max    |    min    |    max    |    min    
+-----------+-----------+-----------+-----------
+ -Infinity | -Infinity | -Infinity | -Infinity
+(1 row)
+
+-- A sum that reaches an infinity stays there
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT SUM(d), AVG(d) FROM float_nan_order_t WHERE id @@@ pdb.all() AND d < 4;
+                                                                            QUERY PLAN                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan) on public.float_nan_order_t
+   Output: pdb.agg_fn('SUM'::text), pdb.agg_fn('AVG'::text)
+   Index: float_nan_order_t_idx
+   Tantivy Query: {"boolean":{"must":[{"with_index":{"query":{"all":{"field":"id"}}}},{"range":{"field":"d","lower_bound":null,"upper_bound":{"excluded":4.0}}}]}}
+     Applies to Aggregates: SUM(d), AVG(d)
+     Aggregate Definition: {"0":{"sum":{"field":"d","missing":null,"none_if_no_match":true}},"1":{"avg":{"field":"d","missing":null}}}
+(6 rows)
+
+SELECT SUM(d), AVG(d) FROM float_nan_order_t WHERE id @@@ pdb.all() AND d < 4;
+    sum    |    avg    
+-----------+-----------
+ -Infinity | -Infinity
+(1 row)
+
+-- Parity
+SET paradedb.enable_aggregate_custom_scan TO off;
+SET paradedb.enable_custom_scan TO off;
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC, id LIMIT 5;
+ id |    d     
+----+----------
+  4 |         
+  2 |      NaN
+  7 |      NaN
+  9 |      NaN
+  3 | Infinity
+(5 rows)
+
+SELECT id, d FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY d DESC NULLS LAST, id LIMIT 4;
+ id |    d     
+----+----------
+  2 |      NaN
+  7 |      NaN
+  9 |      NaN
+  3 | Infinity
+(4 rows)
+
+SELECT id, r FROM float_nan_order_t WHERE id @@@ pdb.all() ORDER BY r ASC, id LIMIT 6;
+ id |     r     
+----+-----------
+  6 | -Infinity
+  5 |         1
+  8 |         3
+  1 |         5
+  3 |  Infinity
+  2 |       NaN
+(6 rows)
+
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d = 'NaN' ORDER BY id;
+ id 
+----
+  2
+  7
+  9
+(3 rows)
+
+SELECT id FROM float_nan_order_t WHERE id @@@ pdb.all() AND d > 'Infinity' ORDER BY id;
+ id 
+----
+  2
+  7
+  9
+(3 rows)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t WHERE id @@@ pdb.all();
+ max |    min    | max |    min    
+-----+-----------+-----+-----------
+ NaN | -Infinity | NaN | -Infinity
+(1 row)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'NaN';
+ max | min | max | min 
+-----+-----+-----+-----
+ NaN | NaN | NaN | NaN
+(1 row)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = 'Infinity';
+   max    |   min    |   max    |   min    
+----------+----------+----------+----------
+ Infinity | Infinity | Infinity | Infinity
+(1 row)
+
+SELECT MAX(d), MIN(d), MAX(r), MIN(r) FROM float_nan_order_t
+WHERE id @@@ pdb.all() AND d = '-Infinity';
+    max    |    min    |    max    |    min    
+-----------+-----------+-----------+-----------
+ -Infinity | -Infinity | -Infinity | -Infinity
+(1 row)
+
+SELECT SUM(d), AVG(d) FROM float_nan_order_t WHERE id @@@ pdb.all() AND d < 4;
+    sum    |    avg    
+-----------+-----------
+ -Infinity | -Infinity
+(1 row)
+
+RESET paradedb.enable_custom_scan;
+RESET paradedb.enable_aggregate_custom_scan;
+RESET max_parallel_workers_per_gather;
+DROP TABLE float_nan_order_t;
