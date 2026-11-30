@@ -76,16 +76,22 @@ FROM groupby_conflict_test
 WHERE title ||| 'Product'
 GROUP BY price
 ORDER BY price;
-                                                                                                QUERY PLAN                                                                                                
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Custom Scan (ParadeDB Aggregate Scan) on public.groupby_conflict_test
-   Output: price, pdb.agg_fn('SUM'::text), pdb.agg_fn('COUNT(*)'::text)
-   Index: groupby_conflict_idx
-   Tantivy Query: {"with_index":{"query":{"match":{"field":"title","value":"Product","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
-     Applies to Aggregates: SUM(price), COUNT(*)
-     Group By: price
-     Aggregate Definition: {"grouped":{"aggs":{"0":{"sum":{"field":"price","missing":null,"none_if_no_match":true}}},"terms":{"field":"price","order":{"_key":"asc"},"segment_size":65000,"size":65000}}}
-(7 rows)
+                                                                                                                                 QUERY PLAN                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: price, (sum(price)), (count(*))
+   Sort Key: groupby_conflict_test.price
+   ->  Custom Scan (ParadeDB Aggregate Scan)
+         Output: price, (sum(price)), (count(*))
+         Backend: DataFusion
+         Indexes: groupby_conflict_idx (groupby_conflict_test)
+         Group By: price
+         Aggregates: SUM(price), COUNT(*)
+         DataFusion Physical Plan: 
+           : AggregateExec: mode=Single, gby=[price@0 as price], aggr=[sum(groupby_conflict_test_0.price) as agg_0, count(1) as agg_1]
+           :   CooperativeExec
+           :     PgSearchScan: table=groupby_conflict_test, segments=1, visibility=eager, query={"with_index":{"query":{"match":{"field":"title","value":"Product","tokenizer":null,"distance":null,"transposition_cost_one":null,"prefix":null,"conjunction_mode":false}}}}
+(13 rows)
 
 -- Execute the query
 SELECT price, SUM(price) as total_price, COUNT(*) as count
