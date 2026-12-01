@@ -109,6 +109,8 @@ Notes:
 
 ## Step 4: Convert Sampled Data to CSV
 
+A dataset with `load_format = "parquet"` in its config loads the Parquet files and skips this step. Stack Overflow is one. Its sampled data gets embeddings in place of the conversion, see [stackoverflow/README.md](stackoverflow/README.md).
+
 Run the `convert` command for each sampled size to produce CSV versions. The `--tables` flag takes a comma-separated list of all tables to convert.
 
 ```bash
@@ -149,7 +151,7 @@ Notes:
 
 ## Step 5: Load the Heap
 
-Load the sampled CSV data into Postgres with `load-heap`:
+Load the sampled data into Postgres with `load-heap`:
 
 ```bash
 POSTGRES_URL="postgresql://localhost:28818/postgres"
@@ -160,7 +162,7 @@ cargo run --release -- load-heap \
   --size 100k
 ```
 
-`load-heap` reads from `{s3_base_path}/sampled/{size}/csv/{table}/`, creates tables from `datasets/{dataset}/create_tables.sql`, and bulk-loads CSV files. Use `--data-source` to override `s3_base_path` from the dataset config.
+`load-heap` reads from `{s3_base_path}/sampled/{size}/{load_format}/{table}/`, creates tables from `datasets/{dataset}/create_tables.sql`, and bulk-loads the files. A Parquet file must have every column of its table, except the `GENERATED` ones. Use `--data-source` to override `s3_base_path` from the dataset config.
 
 ## Step 6: Snapshot or Restore the Heap
 

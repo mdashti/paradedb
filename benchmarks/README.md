@@ -43,9 +43,9 @@ Query timing is done via `pg_stat_statements`, so you'll need to configure it. T
 
 ## Usage
 
-The `benchmark` subcommand runs benchmarks against an already-loaded heap. `load-heap` bulk-loads CSV data into Postgres, `snapshot-heap` and `restore-heap` manage pgBackRest heap snapshots, and `sample`/`convert` prepare source data. See [DATASET_PREPARATION.md](DATASET_PREPARATION.md) for the full dataset flow.
+The `benchmark` subcommand runs benchmarks against an already-loaded heap. `load-heap` bulk-loads the sampled CSV or Parquet data into Postgres, `snapshot-heap` and `restore-heap` manage pgBackRest heap snapshots, and `sample`/`convert` prepare source data. See [DATASET_PREPARATION.md](DATASET_PREPARATION.md) for the full dataset flow.
 
-To reproduce a benchmark locally from existing CSV data, load the heap once and then run `benchmark`:
+To reproduce a benchmark locally from existing sampled data, load the heap once and then run `benchmark`:
 
 ```bash
 POSTGRES_URL="postgresql://localhost:28818/postgres"
@@ -106,7 +106,7 @@ cargo run -- --help
 
 ## Notable Heap Options
 
-- `load-heap --size`: Selects `sampled/{size}/csv` under the data source.
+- `load-heap --size`: Selects `sampled/{size}/csv` or `sampled/{size}/parquet` under the data source, by the `load_format` of the dataset.
 - `load-heap --data-source`: Overrides `s3_base_path` in `datasets/{dataset}/config.toml`.
 - `snapshot-heap --pgdata` / `restore-heap --pgdata`: Points pgBackRest at the stopped Postgres data directory. This can also be provided with `PGDATA`.
 - `snapshot-heap --config` / `restore-heap --config`: Uses an existing pgBackRest config instead of generating one.
