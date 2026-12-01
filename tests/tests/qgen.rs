@@ -224,7 +224,7 @@ const COLUMNS: &[Column] = &[
             "ARRAY[(floor(random() * 10) + 1)::float4, (floor(random() * 10) + 1)::float4, (floor(random() * 10) + 1)::float4]::vector(3)",
         ),
     // `0.1`, `0.3` and `413491800` are not exact in `float4`.
-    // TODO(#7704): add `-0` to both float columns.
+    // TODO(#6609): add `-0` to both float columns.
     Column::new("ratio", "REAL", "'0.1'")
         .random_generator_sql(
             "(ARRAY ['0.1', '0.25', '0.3', '2.5', '100', '413491800', 'NaN', 'Infinity', '-Infinity', NULL]::real[])[(floor(random() * 10) + 1)::int]"
