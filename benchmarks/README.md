@@ -97,7 +97,7 @@ cargo run -- --help
 ## Notable `benchmark` Options
 
 - `--dataset` defaults to "stackoverflow"
-- `--index` (required): Selects the index to build/benchmark, `datasets/{dataset}/indexes/{index}.sql` (e.g. `bm25`).
+- `--index` (required): Selects the index to build/benchmark, `datasets/{dataset}/indexes/{index}.sql` (e.g. `bm25`). It also selects the queries: an index runs the query sets that `[indexes.{index}]` in `config.toml` lists.
 - `--clear-caches` must be set to `false` if you're running on a non-Linux system. (It defaults to `true`).
 - `--skip-index`: Including this skips index creation (and the after-create-index hook). Useful for iterating on queries against an already-indexed database.
 - `--runs`: How many warm samples to capture from each query. Defaults to 3.
@@ -122,6 +122,16 @@ Each benchmark run uses a single dataset located under `datasets/$name`. The hea
 
 The queries that are benchmarked for a dataset are located directly under `datasets/$name/queries/`, or under `datasets/$name/queries/{index}/` when index variants need different SQL. Queries can be defined either as a nested directory (e.g. `queries/{query}/` containing a `README.md` and one or more `.sql` files representing variants such as `postgres.sql`, `hash_partitioned.sql`, `range_partitioned.sql`) or as a standalone `queries/{query}.sql` file. Each SQL file contains a single query. When multiple variants are present in a query directory, they are benchmarked and charted together under the `{query} - {variant}` naming convention.
 
+A query file joins a query set with a `-- @query_set {name}` line. A file without the line is in the `default` set. An index runs the `default` set, unless `config.toml` gives it other sets:
+
+```toml
+[indexes.vector_by_embedding]
+query_sets = ["vector"]
+prewarm = false
+```
+
+With these settings, `--index vector_by_embedding` runs the `vector` queries only and skips `prewarm.sql`.
+
 ### Dataset Directory Layout
 
 `datasets/{name}/`:
@@ -132,6 +142,7 @@ The queries that are benchmarked for a dataset are located directly under `datas
 - `prewarm.sql`
 - `queries/{query}/*.sql` or `queries/{query}.sql` (or under `queries/{index}/`)
 - `after_create_index.sql` (optional)
+- `query_fixtures/{query_set}.sql` (optional): what the queries of a set read, such as query vectors. It runs before the queries of that set, with and without `--skip-index`.
 
 ### Preparing Datasets
 
