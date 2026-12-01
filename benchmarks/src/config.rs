@@ -75,6 +75,10 @@ pub struct IndexConfig {
     /// Whether `prewarm.sql` runs for this index variant.
     #[serde(default = "default_prewarm")]
     pub prewarm: bool,
+    /// Whether `benchmark --recall` checks the queries of this index variant. Only a variant
+    /// whose queries can return an approximate result needs the check.
+    #[serde(default)]
+    pub recall: bool,
 }
 
 fn default_query_sets() -> Vec<String> {
@@ -90,6 +94,7 @@ impl Default for IndexConfig {
         Self {
             query_sets: default_query_sets(),
             prewarm: default_prewarm(),
+            recall: false,
         }
     }
 }
@@ -236,6 +241,7 @@ mod tests {
             IndexConfig {
                 query_sets: vec!["vector".to_owned()],
                 prewarm: true,
+                recall: false,
             }
         );
         assert_eq!(
@@ -243,6 +249,7 @@ mod tests {
             IndexConfig {
                 query_sets: vec![DEFAULT_QUERY_SET.to_owned()],
                 prewarm: true,
+                recall: false,
             }
         );
     }

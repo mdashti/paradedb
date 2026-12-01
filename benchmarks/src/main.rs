@@ -135,6 +135,12 @@ struct BenchmarkArgs {
     /// Whether to clear the OS page cache and Postgres buffer cache before each query.
     #[arg(long, default_value_t = true, num_args = 1)]
     clear_caches: bool,
+
+    /// Report the recall of each query against an exact run of the same query, for an index
+    /// variant with `recall = true` in `config.toml`. The exact run is a brute-force sort, so it
+    /// is slow on a large dataset.
+    #[arg(long, default_value_t = false)]
+    recall: bool,
 }
 
 #[derive(Parser)]
@@ -198,6 +204,8 @@ pub struct QueryRunResults {
     pub cold: f64,
     pub samples: Vec<f64>,
     pub num_results: usize,
+    /// The share of the exact rows that the query returned, when `--recall` measured it.
+    pub recall: Option<f64>,
 }
 
 enum IndexCreationResult {
@@ -280,8 +288,12 @@ impl JSONBenchmarkResult {
             .map(|(label, p)| format!("{label}={:.3}", percentile(&res.results.samples, *p)))
             .collect::<Vec<_>>()
             .join("; ");
+        let recall = res
+            .results
+            .recall
+            .map_or_else(String::new, |recall| format!("recall={recall:.3}; "));
         let extra = format!(
-            "cold_query_ms={:.3}; n={}; {percentiles}; query={}",
+            "cold_query_ms={:.3}; n={}; {percentiles}; {recall}query={}",
             res.results.cold,
             res.results.samples.len(),
             res.query
@@ -655,6 +667,7 @@ async fn execute_benchmark_query(
     args: &BenchmarkArgs,
     query_type: &str,
     query: &str,
+    measure_recall: bool,
 ) -> anyhow::Result<Option<QueryResult>> {
     if args.clear_caches
         && let Err(err) = clear_caches(conn).await
@@ -672,10 +685,24 @@ async fn execute_benchmark_query(
         execute_query_multiple_times(&args.url, query_type, query, args.runs, args.fail_on_error)
             .await?;
     match result {
-        Some(query_results) => {
+        Some(mut query_results) => {
+            if measure_recall {
+                query_results.recall = match query_recall(&args.url, query).await {
+                    Ok(recall) => recall,
+                    Err(err) => {
+                        eprintln!("WARNING: No recall for `{query_type}`: {err:#}");
+                        None
+                    }
+                };
+            }
             println!(
-                "Results: [cold: {:?} ] {:?} | Rows Returned: {}\n",
-                query_results.cold, query_results.samples, query_results.num_results
+                "Results: [cold: {:?} ] {:?} | Rows Returned: {}{}\n",
+                query_results.cold,
+                query_results.samples,
+                query_results.num_results,
+                query_results
+                    .recall
+                    .map_or_else(String::new, |recall| format!(" | Recall: {recall:.3}"))
             );
             Ok(Some(QueryResult {
                 query_type: query_type.to_string(),
@@ -688,6 +715,68 @@ async fn execute_benchmark_query(
             Ok(None)
         }
     }
+}
+
+/// Settings that turn off every ParadeDB custom scan, so that Postgres sorts by the exact value.
+const EXACT_SETTINGS: &str = "SET paradedb.enable_custom_scan TO off; \
+     SET paradedb.enable_join_custom_scan TO off; \
+     SET paradedb.enable_aggregate_custom_scan TO off;";
+
+/// The recall of a query: the share of the rows of its exact run that the query itself returns.
+///
+/// The exact run is the same statement without the ParadeDB custom scans. A query that needs
+/// one, for `pdb.score` for example, has no exact run and gives an error.
+async fn query_recall(url: &str, query: &str) -> anyhow::Result<Option<f64>> {
+    let mut conn = PgConnection::connect(url)
+        .await
+        .with_context(|| "Failed to connect to database")?;
+    let statements: Vec<&str> = query
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .collect();
+    let (measured, settings) = statements
+        .split_last()
+        .with_context(|| "The query has no statement")?;
+    for setting in settings {
+        sqlx::raw_sql(AssertSqlSafe(format!("{setting};")))
+            .execute(&mut conn)
+            .await
+            .with_context(|| format!("Failed to apply query setting: {setting}"))?;
+    }
+    let returned = first_column(&mut conn, measured).await?;
+    // The settings of the query come first, because a query can turn a custom scan on itself.
+    sqlx::raw_sql(EXACT_SETTINGS)
+        .execute(&mut conn)
+        .await
+        .with_context(|| "Failed to turn off the custom scans")?;
+    let exact = first_column(&mut conn, measured)
+        .await
+        .with_context(|| "The exact run failed")?;
+    Ok(recall(&returned, &exact))
+}
+
+/// The first column of each row of a query, as text. It is the row identity in a recall check.
+async fn first_column(conn: &mut PgConnection, query: &str) -> anyhow::Result<Vec<Option<String>>> {
+    sqlx::raw_sql(AssertSqlSafe(query))
+        .fetch_all(conn)
+        .await
+        .with_context(|| format!("Failed to execute query: {query}"))?
+        .iter()
+        // `raw_sql` returns every value as text, so the declared type of the column is not checked.
+        .map(|row| row.try_get_unchecked::<Option<String>, _>(0))
+        .collect::<Result<_, _>>()
+        .with_context(|| "Failed to read the first column")
+}
+
+/// The share of the `exact` rows that are also in `returned`, or `None` without exact rows.
+fn recall(returned: &[Option<String>], exact: &[Option<String>]) -> Option<f64> {
+    if exact.is_empty() {
+        return None;
+    }
+    let returned: HashSet<_> = returned.iter().collect();
+    let found = exact.iter().filter(|row| returned.contains(row)).count();
+    Some(found as f64 / exact.len() as f64)
 }
 
 async fn vacuum(conn: &mut PgConnection, statement: &'static str) -> anyhow::Result<()> {
@@ -768,8 +857,14 @@ async fn run_benchmarks(args: &BenchmarkArgs) -> anyhow::Result<Vec<QueryResult>
     let mut results = Vec::new();
     for query_item in &parsed_queries {
         let query = substitute_vars(&query_item.query, &query_params)?;
-        if let Some(res) =
-            execute_benchmark_query(&mut utility_conn, args, &query_item.query_type, &query).await?
+        if let Some(res) = execute_benchmark_query(
+            &mut utility_conn,
+            args,
+            &query_item.query_type,
+            &query,
+            args.recall && index_config.recall,
+        )
+        .await?
         {
             results.push(res);
         }
@@ -791,7 +886,8 @@ async fn run_benchmarks(args: &BenchmarkArgs) -> anyhow::Result<Vec<QueryResult>
             let dirty_query_type =
                 format!("{} ({}% visible)", query_item.query_type, visible_pct_str);
             if let Some(res) =
-                execute_benchmark_query(&mut utility_conn, args, &dirty_query_type, &query).await?
+                execute_benchmark_query(&mut utility_conn, args, &dirty_query_type, &query, false)
+                    .await?
             {
                 results.push(res);
             }
@@ -1957,6 +2053,7 @@ mod tests {
                 cold: 11.108,
                 samples: vec![10.0, 12.0, 14.0],
                 num_results: 1,
+                recall: None,
             },
         });
 
@@ -1965,6 +2062,41 @@ mod tests {
         assert_eq!(out[0].unit, "mean ms");
         assert_eq!(out[0].value, 12.0);
         assert!(out[0].extra.contains("p50=12.000"), "{}", out[0].extra);
+        assert!(!out[0].extra.contains("recall"), "{}", out[0].extra);
+    }
+
+    /// A faster query that lost rows must be visible next to its latency.
+    #[test]
+    fn measured_recall_is_published_with_the_query_result() {
+        let out = JSONBenchmarkResult::from_query_result(QueryResult {
+            query_type: "vector_top_k".to_owned(),
+            query: "SELECT id FROM t ORDER BY v <=> '[1]' LIMIT 4".to_owned(),
+            results: QueryRunResults {
+                cold: 2.0,
+                samples: vec![1.0],
+                num_results: 4,
+                recall: recall(&rows(&["7", "3", "9", "1"]), &rows(&["3", "7", "2", "4"])),
+            },
+        });
+
+        assert!(
+            out[0].extra.contains("; recall=0.500; "),
+            "{}",
+            out[0].extra
+        );
+    }
+
+    #[test]
+    fn recall_needs_exact_rows() {
+        assert_eq!(recall(&rows(&["1"]), &[]), None);
+        assert_eq!(recall(&[], &rows(&["1", "2"])), Some(0.0));
+    }
+
+    fn rows(values: &[&str]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|value| Some((*value).to_owned()))
+            .collect()
     }
 
     #[test]

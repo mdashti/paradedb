@@ -103,6 +103,7 @@ cargo run -- --help
 - `--runs`: How many warm samples to capture from each query. Defaults to 3.
 - `--query-filter`: Runs only the queries whose name (`{query}` or `{query} - {variant}`) matches this regex. The dirty (`% visible`) runs of a matching query also run.
 - `--vacuum`: Controls whether `VACUUM FULL ANALYZE`, followed by `VACUUM ANALYZE` to update the visibility map, runs before the queries. Defaults to `true`.
+- `--recall`: Reports the recall of each query next to its latency, for an index with `recall = true` in `config.toml`. The harness runs the query once more without the ParadeDB custom scans, and compares the first column of the two results. That run is a brute-force sort, so use the option on a dataset size where it is cheap.
 
 ## Notable Heap Options
 
@@ -128,9 +129,10 @@ A query file joins a query set with a `-- @query_set {name}` line. A file withou
 [indexes.vector_by_embedding]
 query_sets = ["vector"]
 prewarm = false
+recall = true
 ```
 
-With these settings, `--index vector_by_embedding` runs the `vector` queries only and skips `prewarm.sql`.
+With these settings, `--index vector_by_embedding` runs the `vector` queries only, skips `prewarm.sql`, and checks the recall of its queries under `--recall`.
 
 ### Dataset Directory Layout
 

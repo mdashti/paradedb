@@ -25,16 +25,19 @@ parent = "stackoverflow_posts"
 parent_join_col = "owner_user_id"
 join_col = "id"
 
-# A vector layout runs the `vector` query set only. It skips `pg_prewarm`, because the
-# vector indexes at 20m are larger than memory.
+# A vector layout runs the `vector` query set only, and `--recall` checks those queries.
+# It skips `pg_prewarm`, because the vector indexes at 20m are larger than memory.
 [indexes.vector_by_join_key]
 query_sets = ["vector"]
 prewarm = false
+recall = true
 
 [indexes.vector_by_embedding]
 query_sets = ["vector"]
 prewarm = false
+recall = true
 
 [indexes.vector_unpartitioned]
 query_sets = ["vector"]
 prewarm = false
+recall = true

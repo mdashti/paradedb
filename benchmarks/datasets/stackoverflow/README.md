@@ -36,6 +36,8 @@ Other names describe what the query adds: a share of matching rows that differs 
 
 The query vectors come from `query_fixtures/vector.sql`. See [benchmarks/stackoverflow/README.md](../../stackoverflow/README.md) for the embeddings and the query vectors.
 
+A vector search is approximate, so a latency is only comparable at the same recall. `benchmark --recall` reports the recall of each vector query against an exact run of the same query. `vector_join_comments_posts_hybrid_rrf` has no exact run, because `pdb.score` needs a ParadeDB scan.
+
 ## Comparison Strategy
 
 Queries are split into three families with different comparison strategies:
