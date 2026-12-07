@@ -668,6 +668,9 @@ impl TryFrom<f64> for TantivyValue {
     type Error = TantivyValueError;
 
     fn try_from(val: f64) -> Result<Self, Self::Error> {
+        // Postgres treats every `NaN` as one value. The index compares floats by their bits, so
+        // every `NaN` gets one bit pattern.
+        let val = if val.is_nan() { f64::NAN } else { val };
         Ok(TantivyValue(PdbOwnedValue::F64(val)))
     }
 }
