@@ -260,6 +260,21 @@ pub struct JoinAggregateEntry {
     pub numeric: Option<SearchFieldType>,
 }
 
+impl JoinAggregateEntry {
+    /// `AVG(int8)` that returns its exact sum and count. The DISTINCT form uses the native
+    /// `avg`, which removes the duplicates.
+    pub fn is_exact_int8_avg(&self) -> bool {
+        self.func_oid == F_AVG_INT8 && !self.distinct
+    }
+
+    /// The result is a sum and a count that only Postgres divides, so DataFusion cannot
+    /// compare or sort it.
+    pub fn is_avg_blob(&self) -> bool {
+        matches!(self.agg_kind, AggKind::Avg)
+            && (self.numeric.is_some() || self.is_exact_int8_avg())
+    }
+}
+
 /// What a post-grouping `OVER ()` window aggregate reads as its argument.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum WindowAggInput {
