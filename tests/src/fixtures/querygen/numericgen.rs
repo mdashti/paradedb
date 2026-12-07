@@ -169,16 +169,68 @@ fn generate_sample_values(column: &Column) -> Vec<String> {
             "-1".to_string(),
             "-50".to_string(),
         ]
+    } else if sql_type == "REAL" {
+        // Postgres reads a quoted literal as `real` here. A decimal or integer literal makes
+        // the comparison `float8`.
+        to_strings(&[
+            "0.25",
+            "2.5",
+            "100",
+            "0.1",
+            "0.3",
+            "413491800",
+            "413491808",
+            // An `IN` list casts a plain `1e300` to `real`, which is out of range.
+            "1e300::float8",
+            "'0.1'",
+            "0.1::float8",
+            "'NaN'",
+            "'Infinity'",
+            "'-Infinity'",
+            "'NaN'::float8",
+        ])
+    } else if sql_type == "DOUBLE PRECISION" {
+        to_strings(&[
+            "0.25",
+            "0.5",
+            "2.5",
+            "100",
+            "0.1",
+            "413491800",
+            "1e300",
+            "0.1::real",
+            "2.5::real",
+            "'NaN'",
+            "'Infinity'",
+            "'-Infinity'",
+            "'NaN'::real",
+        ])
+    } else if sql_type == "BIGINT" {
+        to_strings(&[
+            "0",
+            "1",
+            "-1",
+            "9007199254740992",
+            "9007199254740993",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9007199254740992.5",
+        ])
     } else {
         // Default numeric samples
-        vec![
-            "0".to_string(),
-            "1".to_string(),
-            "10".to_string(),
-            "100".to_string(),
-            "0.5".to_string(),
-        ]
+        to_strings(&["0", "1", "10", "100", "0.5"])
     }
+}
+
+fn to_strings(samples: &[&str]) -> Vec<String> {
+    samples.iter().map(|sample| sample.to_string()).collect()
+}
+
+/// The numeric value of a sample literal, used to order the bounds of a `BETWEEN`. A sample can
+/// have quotes and a cast, such as `'NaN'::float8`.
+fn sample_as_f64(sample: &str) -> f64 {
+    let literal = sample.split("::").next().unwrap_or(sample);
+    literal.trim_matches('\'').parse().unwrap_or(0.0)
 }
 
 /// Parse NUMERIC(precision, scale) type string.
@@ -295,13 +347,9 @@ pub fn arb_numeric_comparison<S: AsRef<str>>(
                 2 => proptest::sample::subsequence(values_for_between, 2)
                     .prop_filter_map("need two values for BETWEEN", move |mut vals| {
                         if vals.len() >= 2 {
-                            // Sort to ensure low <= high
-                            vals.sort_by(|a, b| {
-                                a.parse::<f64>()
-                                    .unwrap_or(0.0)
-                                    .partial_cmp(&b.parse::<f64>().unwrap_or(0.0))
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                            // Sort so that low <= high. `total_cmp` puts `NaN` last, where
+                            // Postgres has it.
+                            vals.sort_by(|a, b| sample_as_f64(a).total_cmp(&sample_as_f64(b)));
                             Some(NumericExpr::Between {
                                 column: column_for_between.clone(),
                                 low: vals[0].clone(),
