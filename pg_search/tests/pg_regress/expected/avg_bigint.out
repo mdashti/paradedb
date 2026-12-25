@@ -1,0 +1,262 @@
+CREATE EXTENSION IF NOT EXISTS pg_search;
+CREATE TABLE avg_bigint_t (id int PRIMARY KEY, body text, grp int4, c int8);
+INSERT INTO avg_bigint_t VALUES
+    (1, 'x', 1, 9223372036854775807),
+    (2, 'x', 1, -9223372036854775808),
+    (3, 'x', 1, 0),
+    (4, 'x', 2, 9007199254740993),
+    (5, 'x', 2, 0),
+    (6, 'x', 2, NULL),
+    (7, 'x', 3, 9223372036854775807),
+    (8, 'x', 3, 9223372036854775807),
+    (9, 'x', 4, NULL);
+CREATE INDEX avg_bigint_t_idx ON avg_bigint_t USING paradedb (id, body, grp, c);
+SET max_parallel_workers_per_gather = 0;
+SET paradedb.enable_aggregate_custom_scan TO on;
+-- avg(int8) runs in the DataFusion aggregate backend, and Postgres divides the exact sum
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT avg(c) FROM avg_bigint_t WHERE body @@@ 'x';
+                                                                                                QUERY PLAN                                                                                                
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan)
+   Output: (avg(c))
+   Backend: DataFusion
+   Indexes: avg_bigint_t_idx (avg_bigint_t)
+   Aggregates: AVG(c)
+   DataFusion Physical Plan: 
+     : AggregateExec: mode=Single, gby=[], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0]
+     :   CooperativeExec
+     :     PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}}
+(9 rows)
+
+SELECT avg(c) FROM avg_bigint_t WHERE body @@@ 'x';
+         avg         
+---------------------
+ 2636535896137756087
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT avg(c), sum(c) FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 1;
+                                                                                                                             QUERY PLAN                                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan)
+   Output: (avg(c)), (sum(c))
+   Backend: DataFusion
+   Indexes: avg_bigint_t_idx (avg_bigint_t)
+   Aggregates: AVG(c), SUM(c)
+   DataFusion Physical Plan: 
+     : AggregateExec: mode=Single, gby=[], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0, sum(avg_bigint_t_0.c) as agg_1]
+     :   CooperativeExec
+     :     PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"boolean":{"must":[{"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}},{"term":{"field":"grp","value":1}}]}}
+(9 rows)
+
+SELECT avg(c), sum(c) FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 1;
+           avg           | sum 
+-------------------------+-----
+ -0.33333333333333333333 |  -1
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x' GROUP BY grp ORDER BY grp;
+                                                                                                   QUERY PLAN                                                                                                   
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: grp, (avg(c))
+   Sort Key: avg_bigint_t.grp
+   ->  Custom Scan (ParadeDB Aggregate Scan)
+         Output: grp, (avg(c))
+         Backend: DataFusion
+         Indexes: avg_bigint_t_idx (avg_bigint_t)
+         Group By: grp
+         Aggregates: AVG(c)
+         DataFusion Physical Plan: 
+           : AggregateExec: mode=Single, gby=[grp@0 as grp], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0]
+           :   CooperativeExec
+           :     PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}}
+(13 rows)
+
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x' GROUP BY grp ORDER BY grp;
+ grp |           avg           
+-----+-------------------------
+   1 | -0.33333333333333333333
+   2 |   4503599627370496.5000
+   3 |     9223372036854775807
+   4 |                        
+(4 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT avg(c) = 4503599627370496.5::numeric AS exact
+FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 2;
+                                                                                                                             QUERY PLAN                                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (ParadeDB Aggregate Scan)
+   Output: ((avg(c)) = 4503599627370496.5)
+   Backend: DataFusion
+   Indexes: avg_bigint_t_idx (avg_bigint_t)
+   Aggregates: AVG(c)
+   DataFusion Physical Plan: 
+     : AggregateExec: mode=Single, gby=[], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0]
+     :   CooperativeExec
+     :     PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"boolean":{"must":[{"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}},{"term":{"field":"grp","value":2}}]}}
+(9 rows)
+
+SELECT avg(c) = 4503599627370496.5::numeric AS exact
+FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 2;
+ exact 
+-------
+ t
+(1 row)
+
+-- Postgres sorts and filters on the exact average
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp ORDER BY avg(c) DESC NULLS LAST, grp LIMIT 2;
+                                                                                                      QUERY PLAN                                                                                                      
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: grp, (avg(c))
+   ->  Sort
+         Output: grp, (avg(c))
+         Sort Key: (avg(avg_bigint_t.c)) DESC NULLS LAST, avg_bigint_t.grp
+         ->  Custom Scan (ParadeDB Aggregate Scan)
+               Output: grp, (avg(c))
+               Backend: DataFusion
+               Indexes: avg_bigint_t_idx (avg_bigint_t)
+               Group By: grp
+               Aggregates: AVG(c)
+               DataFusion Physical Plan: 
+                 : AggregateExec: mode=Single, gby=[grp@0 as grp], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0]
+                 :   CooperativeExec
+                 :     PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}}
+(15 rows)
+
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp ORDER BY avg(c) DESC NULLS LAST, grp LIMIT 2;
+ grp |          avg          
+-----+-----------------------
+   3 |   9223372036854775807
+   2 | 4503599627370496.5000
+(2 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) > 4503599627370496 ORDER BY grp;
+WARNING:  Aggregate Scan (DataFusion) not used: HAVING that compares AVG(bigint) is not supported (table: avg_bigint_t)
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: grp
+   Sort Key: avg_bigint_t.grp
+   ->  HashAggregate
+         Output: grp
+         Group Key: avg_bigint_t.grp
+         Filter: (avg(avg_bigint_t.c) > '4503599627370496'::numeric)
+         ->  Custom Scan (ParadeDB Base Scan) on public.avg_bigint_t
+               Output: grp, c
+               Table: avg_bigint_t
+               Index: avg_bigint_t_idx
+               Worker Selection: Cost model
+               Exec Method: ColumnarExecState
+               Columnar: c, grp
+               Scores: false
+               Tantivy Query: {"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}}
+(16 rows)
+
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) > 4503599627370496 ORDER BY grp;
+WARNING:  Aggregate Scan (DataFusion) not used: HAVING that compares AVG(bigint) is not supported (table: avg_bigint_t)
+ grp 
+-----
+   2
+   3
+(2 rows)
+
+-- A null test does not read the average, so it stays in the Aggregate Scan
+EXPLAIN (COSTS OFF, VERBOSE, TIMING OFF)
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) IS NOT NULL ORDER BY grp;
+                                                                                                    QUERY PLAN                                                                                                    
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: grp
+   Sort Key: avg_bigint_t.grp
+   ->  Custom Scan (ParadeDB Aggregate Scan)
+         Output: grp
+         Backend: DataFusion
+         Indexes: avg_bigint_t_idx (avg_bigint_t)
+         Group By: grp
+         Aggregates: AVG(c)
+         DataFusion Physical Plan: 
+           : FilterExec: agg_0@1 IS NOT NULL
+           :   AggregateExec: mode=Single, gby=[grp@0 as grp], aggr=[int8_avg(avg_bigint_t_0.c) as agg_0]
+           :     CooperativeExec
+           :       PgSearchScan: table=avg_bigint_t, segments=1, visibility=eager, query={"with_index":{"query":{"parse_with_field":{"field":"body","query_string":"x","lenient":null,"conjunction_mode":null}}}}
+(14 rows)
+
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) IS NOT NULL ORDER BY grp;
+ grp 
+-----
+   1
+   2
+   3
+(3 rows)
+
+-- Parity
+SET paradedb.enable_aggregate_custom_scan TO off;
+SELECT avg(c) FROM avg_bigint_t WHERE body @@@ 'x';
+         avg         
+---------------------
+ 2636535896137756087
+(1 row)
+
+SELECT avg(c), sum(c) FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 1;
+           avg           | sum 
+-------------------------+-----
+ -0.33333333333333333333 |  -1
+(1 row)
+
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x' GROUP BY grp ORDER BY grp;
+ grp |           avg           
+-----+-------------------------
+   1 | -0.33333333333333333333
+   2 |   4503599627370496.5000
+   3 |     9223372036854775807
+   4 |                        
+(4 rows)
+
+SELECT avg(c) = 4503599627370496.5::numeric AS exact
+FROM avg_bigint_t WHERE body @@@ 'x' AND grp = 2;
+ exact 
+-------
+ t
+(1 row)
+
+SELECT grp, avg(c) FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp ORDER BY avg(c) DESC NULLS LAST, grp LIMIT 2;
+ grp |          avg          
+-----+-----------------------
+   3 |   9223372036854775807
+   2 | 4503599627370496.5000
+(2 rows)
+
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) > 4503599627370496 ORDER BY grp;
+ grp 
+-----
+   2
+   3
+(2 rows)
+
+SELECT grp FROM avg_bigint_t WHERE body @@@ 'x'
+GROUP BY grp HAVING avg(c) IS NOT NULL ORDER BY grp;
+ grp 
+-----
+   1
+   2
+   3
+(3 rows)
+
+RESET paradedb.enable_aggregate_custom_scan;
+RESET max_parallel_workers_per_gather;
+DROP TABLE avg_bigint_t;
