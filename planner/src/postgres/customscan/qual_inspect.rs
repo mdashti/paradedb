@@ -25,7 +25,9 @@ use crate::gucs;
 use crate::nodecast;
 use crate::postgres::customscan::builders::custom_path::RestrictInfoType;
 use crate::postgres::customscan::opexpr::OpExpr;
-use crate::postgres::customscan::pushdown::{PushdownField, try_build_pushdown_qual};
+use crate::postgres::customscan::pushdown::{
+    PushdownField, commute_range_contains, try_build_pushdown_qual,
+};
 use crate::postgres::customscan::{operator_oid, score_funcoids};
 use crate::postgres::deparse::deparse_expr;
 use crate::postgres::index::{any_leaf_partition_index, is_partitioned_index};
@@ -149,6 +151,13 @@ pub enum Qual {
         field: PushdownField,
         ancestor: String,
     },
+    /// Represents `column <@ range` or `column <@ multirange`. `predicate` makes the query.
+    ///
+    /// These operators have no negator, so `NOT` needs `field` to exclude NULLs.
+    PushdownRangeContainment {
+        field: PushdownField,
+        predicate: Box<Qual>,
+    },
     ScoreExpr {
         opoid: pg_sys::Oid,
         value: *mut pg_sys::Node,
@@ -188,6 +197,7 @@ impl Qual {
             Qual::PushdownVarIsFalse { .. } => false,
             Qual::PushdownIsNotNull { .. } => false,
             Qual::PushdownLtreeDescendant { .. } => false,
+            Qual::PushdownRangeContainment { predicate, .. } => predicate.contains_all(),
             Qual::ScoreExpr { .. } => false,
             Qual::HeapExpr {
                 search_query_input, ..
@@ -213,6 +223,7 @@ impl Qual {
             Qual::PushdownVarIsFalse { .. } => false,
             Qual::PushdownIsNotNull { .. } => false,
             Qual::PushdownLtreeDescendant { .. } => false,
+            Qual::PushdownRangeContainment { predicate, .. } => predicate.contains_external_var(),
             Qual::ScoreExpr { .. } => false,
             Qual::HeapExpr { .. } => false,
             Qual::And(quals) => quals.iter().any(|q| q.contains_external_var()),
@@ -236,6 +247,9 @@ impl Qual {
             Qual::PushdownVarIsFalse { .. } => false,
             Qual::PushdownIsNotNull { .. } => false,
             Qual::PushdownLtreeDescendant { .. } => false,
+            Qual::PushdownRangeContainment { predicate, .. } => {
+                predicate.contains_correlated_param(root)
+            }
             Qual::ScoreExpr { .. } => false,
             Qual::HeapExpr { expr_node, .. } => (*expr_node).contains_correlated_param(root),
             Qual::And(quals) => quals.iter().any(|q| q.contains_correlated_param(root)),
@@ -259,6 +273,7 @@ impl Qual {
             Qual::PushdownVarIsFalse { .. } => true,
             Qual::PushdownIsNotNull { .. } => false,
             Qual::PushdownLtreeDescendant { .. } => false,
+            Qual::PushdownRangeContainment { predicate, .. } => predicate.contains_exprs(),
             Qual::ScoreExpr { .. } => false,
             Qual::HeapExpr { .. } => true,
             Qual::And(quals) => quals.iter().any(|q| q.contains_exprs()),
@@ -282,6 +297,7 @@ impl Qual {
             Qual::PushdownVarIsFalse { .. } => false,
             Qual::PushdownIsNotNull { .. } => false,
             Qual::PushdownLtreeDescendant { .. } => false,
+            Qual::PushdownRangeContainment { predicate, .. } => predicate.contains_score_exprs(),
             Qual::ScoreExpr { .. } => true,
             Qual::HeapExpr { .. } => false,
             Qual::And(quals) => quals.iter().any(|q| q.contains_score_exprs()),
@@ -299,6 +315,7 @@ impl Qual {
             Qual::Or(quals) => quals.iter_mut().for_each(|q| q.collect_exprs(exprs)),
             Qual::Not(qual) => qual.collect_exprs(exprs),
             Qual::Security(qual) => qual.collect_exprs(exprs),
+            Qual::PushdownRangeContainment { predicate, .. } => predicate.collect_exprs(exprs),
             _ => {}
         }
     }
@@ -306,7 +323,11 @@ impl Qual {
     /// True if, as a top-level AND branch, [`optimize_quals_with_heap_expr`] merges this qual
     /// into the `indexed_query` of the innermost sibling heap filter.
     pub fn is_indexed_conjunct(&self) -> bool {
-        if let Qual::Security(inner) = self {
+        if let Qual::Security(inner)
+        | Qual::PushdownRangeContainment {
+            predicate: inner, ..
+        } = self
+        {
             return inner.is_indexed_conjunct();
         }
         matches!(
@@ -397,6 +418,20 @@ fn generic_negation(input: SearchQueryInput) -> SearchQueryInput {
     }
 }
 
+/// Negate a search predicate that is NULL where `null_guard` doesn't match.
+fn guarded_negation(input: SearchQueryInput, null_guard: SearchQueryInput) -> SearchQueryInput {
+    SearchQueryInput::Boolean {
+        // The guard filters NULLs without changing relevance scores.
+        must: vec![SearchQueryInput::ConstScore {
+            query: Box::new(null_guard),
+            score: 0.0,
+        }],
+        should: Default::default(),
+        must_not: vec![input],
+        minimum_should_match: None,
+    }
+}
+
 /// Caches the index relation opened while negating a `WithIndex` query tree so
 /// schema lookups are not repeated for every negated leaf.
 struct NegationContext {
@@ -443,19 +478,9 @@ fn negate_fielded_input(input: SearchQueryInput, ctx: &mut NegationContext) -> S
                 .index_relation
                 .as_ref()
                 .and_then(|index| index.schema().ok()?.null_guard(&input));
-            let Some(null_guard) = null_guard else {
-                return generic_negation(input);
-            };
-
-            SearchQueryInput::Boolean {
-                // The guard filters NULLs without changing relevance scores.
-                must: vec![SearchQueryInput::ConstScore {
-                    query: Box::new(null_guard),
-                    score: 0.0,
-                }],
-                should: Default::default(),
-                must_not: vec![input],
-                minimum_should_match: None,
+            match null_guard {
+                Some(null_guard) => guarded_negation(input, null_guard),
+                None => generic_negation(input),
             }
         }
     }
@@ -509,6 +534,12 @@ fn negated_search_query_input_with_context(
             }
         }
         Qual::OpExpr { .. } => negate_fielded_input(SearchQueryInput::from(qual), ctx),
+        Qual::PushdownRangeContainment { field, .. } => guarded_negation(
+            SearchQueryInput::from(qual),
+            SearchQueryInput::from(&Qual::PushdownIsNotNull {
+                field: field.clone(),
+            }),
+        ),
         _ => generic_negation(SearchQueryInput::from(qual)),
     }
 }
@@ -627,6 +658,9 @@ impl From<&Qual> for SearchQueryInput {
                     synonyms: None,
                 },
             },
+            Qual::PushdownRangeContainment { predicate, .. } => {
+                SearchQueryInput::from(predicate.as_ref())
+            }
             Qual::ScoreExpr { opoid, value } => unsafe {
                 let score_value = {
                     let expr_state = pg_sys::ExecInitExpr((*value).cast(), std::ptr::null_mut());
@@ -1388,6 +1422,7 @@ unsafe fn opexpr(
     state: &mut QualExtractState,
     attempt_pushdown: bool,
 ) -> Option<Qual> {
+    let opexpr = commute_range_contains(opexpr);
     let args = opexpr.args();
     let mut lhs = args.get_ptr(0)?;
     let rhs = args.get_ptr(1)?;
