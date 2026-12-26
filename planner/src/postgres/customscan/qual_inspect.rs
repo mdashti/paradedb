@@ -397,6 +397,20 @@ fn generic_negation(input: SearchQueryInput) -> SearchQueryInput {
     }
 }
 
+/// Negate a search predicate that is NULL where `null_guard` doesn't match.
+fn guarded_negation(input: SearchQueryInput, null_guard: SearchQueryInput) -> SearchQueryInput {
+    SearchQueryInput::Boolean {
+        // The guard filters NULLs without changing relevance scores.
+        must: vec![SearchQueryInput::ConstScore {
+            query: Box::new(null_guard),
+            score: 0.0,
+        }],
+        should: Default::default(),
+        must_not: vec![input],
+        minimum_should_match: None,
+    }
+}
+
 /// Caches the index relation opened while negating a `WithIndex` query tree so
 /// schema lookups are not repeated for every negated leaf.
 struct NegationContext {
@@ -443,19 +457,9 @@ fn negate_fielded_input(input: SearchQueryInput, ctx: &mut NegationContext) -> S
                 .index_relation
                 .as_ref()
                 .and_then(|index| index.schema().ok()?.null_guard(&input));
-            let Some(null_guard) = null_guard else {
-                return generic_negation(input);
-            };
-
-            SearchQueryInput::Boolean {
-                // The guard filters NULLs without changing relevance scores.
-                must: vec![SearchQueryInput::ConstScore {
-                    query: Box::new(null_guard),
-                    score: 0.0,
-                }],
-                should: Default::default(),
-                must_not: vec![input],
-                minimum_should_match: None,
+            match null_guard {
+                Some(null_guard) => guarded_negation(input, null_guard),
+                None => generic_negation(input),
             }
         }
     }
@@ -509,6 +513,12 @@ fn negated_search_query_input_with_context(
             }
         }
         Qual::OpExpr { .. } => negate_fielded_input(SearchQueryInput::from(qual), ctx),
+        Qual::PushdownLtreeDescendant { field, .. } => guarded_negation(
+            SearchQueryInput::from(qual),
+            SearchQueryInput::from(&Qual::PushdownIsNotNull {
+                field: field.clone(),
+            }),
+        ),
         _ => generic_negation(SearchQueryInput::from(qual)),
     }
 }
